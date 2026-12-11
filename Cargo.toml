@@ -1,0 +1,46 @@
+[package]
+name = "ardor-converter"
+version = "0.1.0"
+edition = "2024"
+description = "工業級 Ultima Online 資源轉換工具，將 MUL/UOP 轉為高性能 .rpx 格式"
+license = "MIT OR Apache-2.0"
+authors = ["Ardor-UO Team"]
+repository = "https://github.com/ardor-uo/ardor-converter"
+readme = "README.md"
+
+[lib]
+name = "ardor_converter"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ardor-converter"
+path = "src/main.rs"
+
+[[bin]]
+name = "debug_uop"
+path = "src/bin/debug_uop.rs"
+
+[dependencies]
+anyhow = "1.0"
+thiserror = "1.0"
+clap = { version = "4.0", features = ["derive", "env"] }
+memmap2 = "0.9"
+zstd = "0.13"
+encoding_rs = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+bincode = "2.0"
+log = "0.4"
+env_logger = "0.11"
+rayon = "1.10"
+crossbeam = "0.8"
+glob-match = "0.2.1"
+flate2 = "1.0"
+
+[dev-dependencies]
+tempfile = "3.10"
+assert_fs = "1.0"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
