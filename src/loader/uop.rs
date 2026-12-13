@@ -224,9 +224,11 @@ impl UopParser {
         let mut i = 0;
 
         while i + 12 < s.len() {
-            edi = (u32::from(s[i + 3]) << 24 | u32::from(s[i + 2]) << 16 | u32::from(s[i + 1]) << 8 | u32::from(s[i])).wrapping_add(edi);
-            esi = (u32::from(s[i + 7]) << 24 | u32::from(s[i + 6]) << 16 | u32::from(s[i + 5]) << 8 | u32::from(s[i + 4])).wrapping_add(esi);
-            edx = (u32::from(s[i + 11]) << 24 | u32::from(s[i + 10]) << 16 | u32::from(s[i + 9]) << 8 | u32::from(s[i + 8])).wrapping_sub(esi);
+            // 位元組分組已以實測校準（ClassicUO `CreateHash`）：edi←g1、esi←g2、edx←g0。
+            // 舊版誤用 edi←g0／esi←g1／edx←g2，導致所有條目雜湊查詢必 miss。
+            edi = (u32::from(s[i + 7]) << 24 | u32::from(s[i + 6]) << 16 | u32::from(s[i + 5]) << 8 | u32::from(s[i + 4])).wrapping_add(edi);
+            esi = (u32::from(s[i + 11]) << 24 | u32::from(s[i + 10]) << 16 | u32::from(s[i + 9]) << 8 | u32::from(s[i + 8])).wrapping_add(esi);
+            edx = (u32::from(s[i + 3]) << 24 | u32::from(s[i + 2]) << 16 | u32::from(s[i + 1]) << 8 | u32::from(s[i])).wrapping_sub(esi);
 
             edx = (edx.wrapping_add(ebx)) ^ (esi >> 28) ^ (esi << 4);
             esi = esi.wrapping_add(edi);

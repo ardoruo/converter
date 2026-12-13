@@ -118,7 +118,16 @@ impl WorldMapConverter {
                 // map0LegacyMUL.uop 或 map0.mul
                 let rest = &filename[3..];
                 let numeric_end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-                rest[..numeric_end].parse::<u8>().ok()
+                // `map{i}xLegacyMUL.uop` 在 ClassicUO 是**獨立資料集**（`_filesMapX`），
+                // 由 `LoadMap(i, useXFiles)` 整份切換，不是 map{i} 的擴充區塊；但檔名
+                // 會被解析成同一個 map id，若納入會依目錄讀取順序蓋掉正式檔。
+                // 決策：伺服器一律採用**非 X 資料集**（客戶端未啟用 `useXFiles` 時即為
+                // 同一份資料），因此在此明確排除 X 變體。
+                if rest.as_bytes().get(numeric_end) == Some(&b'x') {
+                    None
+                } else {
+                    rest[..numeric_end].parse::<u8>().ok()
+                }
             } else if filename.starts_with("facet") {
                 // facet0.mul
                 let rest = &filename[5..];
@@ -330,61 +339,126 @@ impl WorldMapConverter {
     }
 
     /// 載入地圖資料（UOP 或 MUL）。
+    ///
+    /// 兩種來源的最終契約相同：回傳**連續 land 串流**，長度恰為
+    /// `total_blocks × 192`，順序為線性 block 索引 0..total_blocks。
+    /// 任何不符（條目缺失、長度非 196 倍數、block 數不符）一律回傳錯誤，
+    /// 絕不補零／截斷／略過——靜默修補會製造「幻象陸地」並讓整張圖位移。
     fn load_map_data(map_path: &Path) -> ConverterResult<Vec<u8>> {
+        const LAND_BYTES: usize = 8 * 8 * 3; // 192
+        const MUL_BLOCK_BYTES: usize = LAND_BYTES + 4; // 196（含 4 byte 區塊段頭）
+        const BLOCKS_PER_ENTRY: usize = 4096; // 802,816 / 196
+
         let extension = map_path.extension().unwrap_or_default().to_string_lossy();
-        println!("載入地圖資料: {:?}, 副檔名: {}", map_path, extension);
+        let map_id = Self::extract_map_id(map_path).unwrap_or(0);
+        let total_blocks = Self::total_blocks_for_map(map_id);
+        let needed = total_blocks * LAND_BYTES;
+        println!(
+            "載入地圖資料: {:?}, 副檔名: {}, map_id: {}, 期望 block 數: {}",
+            map_path, extension, map_id, total_blocks
+        );
+
+        let mut map_data = Vec::with_capacity(needed);
         if extension == "uop" {
-            // 使用 UOP 解析器
-            println!("解析 UOP 檔案...");
+            // 依「邏輯索引」組裝：以檔名雜湊定位條目 k，k 對應線性 block 區段
+            // [k×4096, (k+1)×4096)，不依檔案 offset 排序（offset 順序 ≠ 邏輯順序）。
             let parser = UopParser::from_path(map_path)?;
-            let map_id = Self::extract_map_id(map_path).unwrap_or(0);
-            let total_blocks = Self::total_blocks_for_map(map_id);
-            let pattern = Self::uop_pattern_from_path(map_path)
-                .ok_or_else(|| crate::converter::ConverterError::InvalidFormat(
-                    "無法從 UOP 檔案路徑提取模式".to_string()
-                ))?;
-            println!("地圖 {}，總區塊數: {}，UOP 模式: {}", map_id, total_blocks, pattern);
-
-            const BLOCK_BYTES: usize = 8 * 8 * 3; // 192 位元組
-            let mut map_data = Vec::with_capacity(total_blocks * BLOCK_BYTES);
-
-            // 除錯：列出前幾個條目
-            let mut debug_count = 0;
-            for block_index in 0..total_blocks {
-                let hash = UopParser::hash_for_entry(&pattern, block_index as u32, ".dat");
-                match parser.get_entry(hash) {
-                    Some(_entry) => {
-                        let block_data = parser.read_file(hash)?;
-                        // 每個區塊應為 192 位元組，但某些 UOP 檔案可能包含額外標頭？
-                        // 我們假設讀取的資料就是原始區塊資料
-                        if block_data.len() == BLOCK_BYTES {
-                            map_data.extend_from_slice(&block_data);
-                        } else {
-                            // 若大小不符，記錄警告並填充零
-                            if debug_count < 5 {
-                                log::info!("區塊 {} 的資料大小不符：預期 {}，實際 {}，填充零", block_index, BLOCK_BYTES, block_data.len());
-                                debug_count += 1;
-                            }
-                            map_data.resize(map_data.len() + BLOCK_BYTES, 0);
-                        }
+            // 各張圖的 UOP 條目命名 secret 不同（實測：map0 用 `map0legacymul`，
+            // map1..5 用 `map{m}legacymul`）。以 chunk 0 是否命中自動選定，選不到即失敗。
+            let candidates = [
+                format!("map{map_id}legacymul"),
+                "map0legacymul".to_string(),
+            ];
+            let pattern = candidates
+                .iter()
+                .find(|pat| {
+                    let h = UopParser::hash_for_entry(pat, 0, ".dat");
+                    parser.get_entry(h).is_some()
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    crate::converter::ConverterError::InvalidFormat(format!(
+                        "地圖 {map_id} 找不到可用的 UOP 條目命名模式（已試 {candidates:?}）"
+                    ))
+                })?;
+            println!("地圖 {map_id} 使用 UOP 模式: {pattern}");
+            let chunks = total_blocks.div_ceil(BLOCKS_PER_ENTRY);
+            let mut blocks_read = 0usize;
+            for k in 0..chunks {
+                let hash = UopParser::hash_for_entry(&pattern, k as u32, ".dat");
+                if parser.get_entry(hash).is_none() {
+                    return Err(crate::converter::ConverterError::InvalidFormat(format!(
+                        "地圖 {map_id} 缺少 UOP 條目 {k}（hash={hash:016x}）"
+                    )));
+                }
+                let stream = parser.read_file(hash)?;
+                if stream.is_empty() || stream.len() % MUL_BLOCK_BYTES != 0 {
+                    return Err(crate::converter::ConverterError::InvalidFormat(format!(
+                        "地圖 {map_id} 條目 {k} 長度 {} 非 196 的整數倍",
+                        stream.len()
+                    )));
+                }
+                // 逐條目硬檢查：非最後一條必須剛好 4096 blocks，最後一條必須足夠覆蓋剩餘量。
+                // 只檢查總數會讓「某條目偏短、另一條目偏長」在總數巧合相等時靜默位移。
+                let blocks_in_entry = stream.len() / MUL_BLOCK_BYTES;
+                let remaining_blocks = total_blocks - k * BLOCKS_PER_ENTRY;
+                let expected_min = remaining_blocks.min(BLOCKS_PER_ENTRY);
+                let is_last = k + 1 == chunks;
+                if (is_last && blocks_in_entry < expected_min)
+                    || (!is_last && blocks_in_entry != BLOCKS_PER_ENTRY)
+                {
+                    return Err(crate::converter::ConverterError::InvalidFormat(format!(
+                        "地圖 {map_id} 條目 {k} block 數 {} 不符（期望 {}，last={is_last}）",
+                        blocks_in_entry, expected_min
+                    )));
+                }
+                for blk in stream.chunks_exact(MUL_BLOCK_BYTES) {
+                    if blocks_read == total_blocks {
+                        break;
                     }
-                    None => {
-                        // 無此區塊，填充零
-                        map_data.resize(map_data.len() + BLOCK_BYTES, 0);
-                    }
+                    map_data.extend_from_slice(&blk[4..]);
+                    blocks_read += 1;
+                }
+                if blocks_read == total_blocks {
+                    break;
                 }
             }
-
-            println!("成功讀取地圖資料，大小: {} 位元組", map_data.len());
-            Ok(map_data)
+            if blocks_read != total_blocks {
+                return Err(crate::converter::ConverterError::InvalidFormat(format!(
+                    "地圖 {map_id} block 數不符：實得 {blocks_read}，期望 {total_blocks}"
+                )));
+            }
         } else {
-            // 假設為原始 MUL 檔案
-            println!("載入原始 MUL 檔案...");
+            // 原始 MUL：同樣是 196 byte/block（含段頭），必須剝除段頭後才對齊
+            // `process_map` 的 192 byte 切片契約。
             let loader = AssetLoader::from_path(map_path)?;
-            let data = loader.as_slice().to_vec();
-            println!("MUL 資料大小: {} 位元組", data.len());
-            Ok(data)
+            let raw = loader.as_slice();
+            println!("MUL 資料大小: {} 位元組", raw.len());
+            if raw.is_empty() || raw.len() % MUL_BLOCK_BYTES != 0 {
+                return Err(crate::converter::ConverterError::InvalidFormat(format!(
+                    "地圖 {map_id} MUL 長度 {} 非 196 的整數倍",
+                    raw.len()
+                )));
+            }
+            let blocks_in_file = raw.len() / MUL_BLOCK_BYTES;
+            if blocks_in_file < total_blocks {
+                return Err(crate::converter::ConverterError::InvalidFormat(format!(
+                    "地圖 {map_id} MUL block 數不足：{blocks_in_file} < {total_blocks}"
+                )));
+            }
+            for blk in raw.chunks_exact(MUL_BLOCK_BYTES).take(total_blocks) {
+                map_data.extend_from_slice(&blk[4..]);
+            }
         }
+
+        if map_data.len() != needed {
+            return Err(crate::converter::ConverterError::InvalidFormat(format!(
+                "地圖 {map_id} land 串流長度不符：{} != {needed}",
+                map_data.len()
+            )));
+        }
+        println!("成功讀取地圖資料，大小: {} 位元組", map_data.len());
+        Ok(map_data)
     }
 
     /// 載入靜態資料，回傳每個區塊的資料（若存在）。
